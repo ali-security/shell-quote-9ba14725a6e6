@@ -1,10 +1,22 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'optional tape test file glob; empty runs the full suite'
+        required: false
+        default: ''
+        type: string
+
+# npm 12 defaults allow-git to none; evalmd (devDependency) depends on fs-extra from a github ref
+env:
+  NPM_CONFIG_ALLOW_GIT: all
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -19,10 +31,11 @@ jobs:
   latest:
     needs: [matrix]
     name: 'latest majors'
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: ${{ fromJson(needs.matrix.outputs.latest) }}
         exclude:
           - os: windows-latest
@@ -40,7 +53,7 @@ jobs:
     - uses: actions/checkout@v3
 
     - name: install rosetta
-      run: softwareupdate --install-rosetta --agree-to-license
+      run: arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
       if: matrix.os == 'macos-latest'
 
     - uses: ljharb/actions/node/install@main
@@ -60,26 +73,25 @@ jobs:
       run: npm install -g npm@6
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
+      # npm 3/4 cannot self-upgrade on windows (ENOENT in .staging); upstream masked that with continue-on-error, so node 6/7 keep their bundled npm
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8 && matrix.node-version <= 9
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
+    timeout-minutes: 30
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: ${{ fromJson(needs.matrix.outputs.nonlatest) }}
         exclude:
           - os: windows-latest
@@ -108,12 +120,128 @@ jobs:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+
+  node-0_4:
+    name: 'node 0.4 (source build, centos 7)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23'
+
+    # npm on node 0.x cannot reach the registry (TLS 1.0 only): install deps with a modern node
+    - run: npm install --ignore-scripts
+
+    # tape@5's bin uses `default` as an object key, a syntax error on node 0.4; tape@4 parses there
+    - run: npm install tape@4 --no-save --ignore-scripts
+
+    - name: restore node 0.4.12 build
+      id: node04-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    # node 0.4 ships no prebuilt binary; compile it where gcc 4.8 + python2 exist
+    - name: build node 0.4.12 from source
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p ~/node04
+        curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz -o ~/node04/node.tar.gz
+        docker run --rm -v ~/node04:/opt/node04 centos:7 bash -exc '
+          sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+          sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y gcc gcc-c++ make python2 openssl-devel
+          cd /tmp && tar xzf /opt/node04/node.tar.gz && cd node-v0.4.12
+          ./configure --without-ssl && make -j"$(nproc)"
+          cp build/default/node /opt/node04/node
+        '
+        rm -f ~/node04/node.tar.gz
+
+    - name: save node 0.4.12 build
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    # tape@4 needs three node 0.4 runtime gaps bridged; the shim lives in RUNNER_TEMP, outside the package tree
+    - name: write node 0.4 compat loader
+      run: |
+        cat > "$RUNNER_TEMP/run04.js" <<'SHIM'
+        // node 0.4 compat: require('stream') is a namespace object there and Stream#pipe returns undefined
+        var Module = require('module');
+        var Stream = require('stream').Stream;
+        var origPipe = Stream.prototype.pipe;
+        Stream.prototype.pipe = function (dest) { origPipe.apply(this, arguments); return dest; };
+        Stream.Stream = Stream;
+        var origLoad = Module._load;
+        Module._load = function (request) {
+        	if (request === 'stream') { return Stream; }
+        	return origLoad.apply(this, arguments);
+        };
+        // console.log is asynchronous on node 0.4, so tape's summary (written from its 'exit' handler) is lost; write synchronously
+        var fs = require('fs');
+        console.log = function () { fs.writeSync(1, Array.prototype.join.call(arguments, ' ') + '\n'); };
+        // node 0.4 emits 'exit' with no code argument; tape only reports (summary + exit status) when it receives 0
+        var origOn = process.on;
+        process.on = function (ev, fn) {
+        	if (ev !== 'exit') { return origOn.apply(this, arguments); }
+        	// process.exit() inside an 'exit' listener re-emits 'exit' on 0.4: run each listener once
+        	var fired = false;
+        	return origOn.call(this, ev, function (code) {
+        		if (fired) { return; }
+        		fired = true;
+        		return fn.call(this, typeof code === 'undefined' ? 0 : code);
+        	});
+        };
+        process.argv.splice(1, 1);
+        require(process.argv[1]);
+        SHIM
+
+    - name: tape on node 0.4.12
+      env:
+        TEST_FILES: ${{ inputs.test-filter || 'test/**/*.js' }}
+      run: |
+        docker run --rm -e TEST_FILES -v "$RUNNER_TEMP:/shim" -v ~/node04:/opt/node04 -v "$PWD:/src" -w /src centos:7 bash -exc '
+          set -f
+          /opt/node04/node -v
+          /opt/node04/node /shim/run04.js /src/node_modules/tape/bin/tape $TEST_FILES
+        '
+
+  pack:
+    name: 'npm pack'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+        cache: npm
+        cache-dependency-path: package.json
+
+    - run: npm install
+
+    - run: npm i -g npm@10.9.0
+
+    - run: npm pack
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: shell-quote-tgz
+        path: shell-quote-*.tgz
+        if-no-files-found: error
 
   node:
     name: 'node majors, windows/mac'
-    needs: [latest, nonlatest]
+    needs: [latest, nonlatest, node-0_4]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'

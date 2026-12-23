@@ -1,6 +1,6 @@
 name: 'Tests: node.js >= 20'
 
-on: [pull_request, push]
+on: [workflow_dispatch]
 
 permissions:
   contents: read
